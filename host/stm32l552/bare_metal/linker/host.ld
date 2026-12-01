@@ -56,7 +56,7 @@ SECTIONS
         _enclave_code_start = .;
         KEEP(*(.app.enclave_code))
         KEEP(*(.app.*))
-        . = _enclave_code_start + 0x400; /* Reserve 1024 bytes */
+        . = _enclave_code_start + 0x7800;
     } > FLASH_BANK_1
 
     .rodata :

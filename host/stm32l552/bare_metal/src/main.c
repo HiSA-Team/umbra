@@ -1,4 +1,5 @@
-#include "fibonacci.h"
+//#include "fibonacci.h"
+#include "remote_attestation.h"
 #include "umbra_hex.h"
 #include <stdint.h>
 
@@ -72,7 +73,7 @@ int main() {
       char hex_buf[11];
 
       if (status == STATUS_SUSPENDED) {
-        umbra_debug_print("[USER] Enclave preempted (SysTick)\n");
+        //umbra_debug_print("[USER] Enclave preempted (SysTick)\n");
       } else if (status == STATUS_TERMINATED) {
         unsigned int full_result = umbra_enclave_status(enclave_ids[i]);
         umbra_debug_print("[USER] Enclave terminated! R0=");
