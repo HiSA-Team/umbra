@@ -41,7 +41,10 @@ pub fn init_uart() {
         core::ptr::write_volatile(u1 as *mut u32, 0); // CR1=0
         core::ptr::write_volatile((u1 + 0x2C) as *mut u32, 0); // PRESC=0
         core::ptr::write_volatile((u1 + 0x0C) as *mut u32, 556); // BRR (HSI/115200)
-        core::ptr::write_volatile(u1 as *mut u32, (1 << 0) | (1 << 3)); // UE+TE
+        // UE + RE + TE: the receiver (RE, bit 2) is enabled so the Secure UART bridge
+        // veneers (umbra_uart_read) can serve the NS attestation relay — USART1 stays
+        // Secure (RIFSC), so NS cannot poll RX directly and goes through the bridge.
+        core::ptr::write_volatile(u1 as *mut u32, (1 << 0) | (1 << 2) | (1 << 3));
         let mut w: u32 = 0;
         while w < 10_000 {
             core::hint::spin_loop();
@@ -61,6 +64,32 @@ pub fn init_uart() {
     crate::raw_print::print_str("  \\/__/     \\/__/     \\/__/     \\|__|     \\/__/  \n");
     crate::raw_print::print_str("\n");
     crate::raw_print::print_str("[UMBRASecureBoot] Secure Boot started\n");
+}
+
+/// DEV-ONLY: open the Cortex-M55 debug access port and enable secure +
+/// non-secure debug from the FSBL, mirroring embassy-boot-stm32. On a
+/// closed/locked product state the Boot ROM leaves debug shut when booting
+/// from flash; these two BSEC writes re-open it so GDB / STM32CubeProgrammer
+/// can attach. On this BSEC-open Nucleo debug is already open, so it is
+/// effectively a no-op — it exists for closed-part bring-up and parity with
+/// the reference bootloader.
+///
+/// SECURITY: this DEFEATS debug isolation. It is gated behind the `dev_debug`
+/// feature (injected only by `cargo xtask flash n657`) and MUST NEVER ship in
+/// a production image.
+///
+/// BSEC base 0x5600_9000 (Secure). Both registers are write-once per cold
+/// reset and persist until the next cold power-on (ST community: "How to allow
+/// debugger to attach on STM32N6 when booting from flash"). Values + order are
+/// taken verbatim from embassy-boot-stm32.
+#[cfg(feature = "dev_debug")]
+pub fn enable_dev_debug() {
+    unsafe {
+        // Open the debug access port to the Cortex-M55 (offset 0xE90).
+        core::ptr::write_volatile(0x5600_9E90 as *mut u32, 0xB451_B400);
+        // Enable the non-secure/secure debug (offset 0xE8C).
+        core::ptr::write_volatile(0x5600_9E8C as *mut u32, 0xB451_B400);
+    }
 }
 
 pub fn init_kernel() {
@@ -84,72 +113,13 @@ pub fn init_kernel() {
         // NIST SP800-38A F.1.1 ECB-AES128 Vector 1 (matches L552 KAT).
         #[cfg(feature = "n657_aes_hw")]
         {
-            use drivers::aes::AesEngine;
-            let mut kat = drivers::aes::AesHardware::new();
-            let key: [u8; 16] = [
-                0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
-                0x4f, 0x3c,
-            ];
-            let input: [u8; 16] = [
-                0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
-                0x17, 0x2a,
-            ];
-            let expected: [u8; 16] = [
-                0x3a, 0xd7, 0x7b, 0xb4, 0x0d, 0x7a, 0x36, 0x60, 0xa8, 0x9e, 0xca, 0xf3, 0x24, 0x66,
-                0xef, 0x97,
-            ];
-            let mut output = [0u8; 16];
-            kat.init(&key, None);
-            kat.encrypt_block(&input, &mut output);
-            crate::raw_print::print_str("[UMBRASecureBoot] AES KAT (HW): ");
-            crate::raw_print::print_hex_bytes(&output);
-            if output == expected {
-                crate::raw_print::print_str(" PASS\n");
-            } else {
-                crate::raw_print::print_str(" FAIL\n");
-                panic!("AES-128-ECB KAT failed — HW AES path broken");
-            }
-
-            // AES-128-CTR KAT — NIST SP800-38A F.5.1 (Vectors 1+2).
-            // Validates the native CTR path: ALGOMODE=0x6, IV load,
-            // HW counter increment between blocks, internal XOR. Key
-            // is the same as ECB above so the same KEYVALID path is
-            // exercised; IV is the F.5.1 counter; plaintext is F.5.1
-            // block 1+2 concatenated.
-            let ctr_key: [u8; 16] = [
-                0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
-                0x4f, 0x3c,
-            ];
-            let ctr_iv: [u8; 16] = [
-                0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
-                0xfe, 0xff,
-            ];
-            let mut ctr_buf: [u8; 32] = [
-                // Block 1 plaintext (F.5.1)
-                0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
-                0x17, 0x2a, // Block 2 plaintext
-                0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf,
-                0x8e, 0x51,
-            ];
-            let ctr_expected: [u8; 32] = [
-                // Block 1 ciphertext (F.5.1)
-                0x87, 0x4d, 0x61, 0x91, 0xb6, 0x20, 0xe3, 0x26, 0x1b, 0xef, 0x68, 0x64, 0x99, 0x0d,
-                0xb6, 0xce, // Block 2 ciphertext
-                0x98, 0x06, 0xf6, 0x6b, 0x79, 0x70, 0xfd, 0xff, 0x86, 0x17, 0x18, 0x7b, 0xb9, 0xff,
-                0xfd, 0xff,
-            ];
-            kat.init(&ctr_key, None);
-            kat.ctr_xform(&ctr_iv, &mut ctr_buf);
-            crate::raw_print::print_str("[UMBRASecureBoot] CTR KAT (HW): ");
-            crate::raw_print::print_hex_bytes(&ctr_buf[0..16]);
-            crate::raw_print::print_str(" ");
-            crate::raw_print::print_hex_bytes(&ctr_buf[16..32]);
-            if ctr_buf == ctr_expected {
-                crate::raw_print::print_str(" PASS\n");
-            } else {
-                crate::raw_print::print_str(" FAIL\n");
-                panic!("AES-128-CTR KAT failed — HW CTR path broken");
-            }
+            // KAT moved post-share (issue #45): the AES key now arrives over
+            // the SAES->CRYP DHUK shared bus. `provision_and_share_enc_key` runs
+            // after `init_keys` (where enc_key exists), so a fixed-vector
+            // SW-load KAT no longer applies — AesHardware has no SW key load.
+            // A self-consistency KAT (CRYP-shared vs AesEmulated(enc_key))
+            // follows in a later increment; for now the DHUK share itself is the
+            // fail-closed gate (CRYP KEYVALID).
 
             // AEAD trait surface check.
             // Compile-time: verifies that AesHardware satisfies the
@@ -194,9 +164,93 @@ pub fn init_kernel() {
                     core::hint::spin_loop();
                 }
             }
+
+            // HW SHA-256 known-answer test: SHA-256("abc") must equal the FIPS-180-4
+            // vector. Proves the HASH-peripheral digest is CORRECT (not merely
+            // deterministic — the state-continuity round-trip alone can't tell the
+            // difference). Fail-closed: a wrong digest silently corrupts the chained
+            // measurement and the state roots that depend on it.
+            {
+                let mut kat = [0u8; 32];
+                drivers::hash::Hash::new().sha256(b"abc", &mut kat);
+                const SHA256_ABC: [u8; 32] = [
+                    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d,
+                    0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10,
+                    0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+                ];
+                if kat == SHA256_ABC {
+                    crate::raw_print::print_str("[UMBRASecureBoot] SHA-256 HW KAT: PASS\n");
+                } else {
+                    crate::raw_print::print_str("[UMBRASecureBoot] SHA-256 HW KAT: FAIL — halt\n");
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
+                // Non-zero => the HASH DCIS interrupt fired during the KAT (thread
+                // context). The checkpoint (SVC handler) hits are inspectable via GDB
+                // on `drivers::crypto_wait::HASH_IRQ_HITS`.
+                crate::raw_print::print_str("[UMBRASecureBoot] HASH IRQ hits: ");
+                crate::raw_print::print_hex(
+                    drivers::crypto_wait::HASH_IRQ_HITS.load(core::sync::atomic::Ordering::SeqCst),
+                );
+                crate::raw_print::print_str("\n");
+            }
+
+            // issue #45: wrap the derived enc_key under DHUK and share it to
+            // CRYP over the SAES silicon bus, so the AES key reaches CRYP off
+            // the CPU register path. Runs here (after init_keys) because that is
+            // where enc_key exists. Uses the first 16 bytes (AES-128) of the
+            // 32-byte derived key. Fail-closed on CRYP KEYVALID inside.
+            #[cfg(feature = "n657_aes_hw")]
+            {
+                let mut enc_key = [0u8; 16];
+                enc_key.copy_from_slice(&k.enc_key[..16]);
+                crate::dhuk_provision::provision_and_share_enc_key(&enc_key);
+
+                // Self-consistency KAT (issue #45). No fixed NIST vector is
+                // possible — enc_key is rebuild-random — so the SW AES is the
+                // oracle: encrypt a known block via CRYP (DHUK-shared key) and
+                // via AesEmulated(enc_key); equality proves CRYP's shared key
+                // equals enc_key end-to-end. Fail-closed.
+                use drivers::aes::AesEngine;
+                let pt: [u8; 16] = [
+                    0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73,
+                    0x93, 0x17, 0x2a,
+                ];
+                let mut hw = drivers::aes::AesHardware::new();
+                hw.init(&enc_key, None); // configure_ecb_shared; key arg ignored
+                let mut hw_ct = [0u8; 16];
+                hw.encrypt_block(&pt, &mut hw_ct);
+
+                let mut sw = drivers::aes::AesEmulated::new();
+                sw.init(&enc_key, None);
+                let mut sw_ct = [0u8; 16];
+                sw.encrypt_block(&pt, &mut sw_ct);
+
+                crate::raw_print::print_str("[UMBRASecureBoot] DHUK KAT: ");
+                if hw_ct == sw_ct {
+                    crate::raw_print::print_str("PASS\n");
+                } else {
+                    crate::raw_print::print_str("FAIL\n");
+                    panic!("DHUK self-consistency KAT failed — shared key != enc_key");
+                }
+            }
         }
         core::ptr::write_volatile(0x5600_4800 as *mut u32, 0xAAAA_u32);
 
         crate::raw_print::print_str("[UMBRASecureBoot] Kernel Initialized\n");
+
+        // Async prefetch engine self-test: kick a BACKGROUND copy and confirm the
+        // DMA→TC-IRQ→PendSV chain fired on its own (hits ≥ 1) and the bytes match — the
+        // install (cache maintenance) ran in PendSV, not inline. Dev diagnostic.
+        let (pf_hits, pf_ok) = crate::prefetch::self_test();
+        crate::raw_print::print_str("[UMBRASecureBoot] prefetch async: hits=");
+        crate::raw_print::print_hex(pf_hits);
+        crate::raw_print::print_str(if pf_ok { " bytes=OK\n" } else { " bytes=DIFF\n" });
+
+        // Phase 2a: probe the RISAF data-read trap (safe-eviction primitive). Halts on the
+        // fault — reveals which fault fires so the eviction-miss recovery can hook it.
+        #[cfg(feature = "eviction_probe")]
+        crate::prefetch::risaf_trap_probe();
     }
 }

@@ -1,8 +1,8 @@
 // Author: Salvatore Bramante <salvatore.bramante@imtlucca.it>
 
 //! Secure security setup + Non-Secure boot trampolines.
-//! Hosts `init_security` (SAU/MPU/RISAF), `configure_ns_boot` (NS SAU
-//! regions + VTOR_NS) and `jump_to_ns` (the NS world handoff). Lifted
+//! Hosts `init_security` (SAU/MPU/RISAF), `configure_untrusted_boot` (NS SAU
+//! regions + VTOR_NS) and `jump_to_untrusted` (the NS world handoff). Lifted
 //! verbatim from the monolithic `platform_impl.rs` during
 //!. Pure file reorganization; no semantic changes.
 
@@ -14,6 +14,12 @@ pub fn init_security() {
     use drivers::risaf::{Risaf, RisafInstance};
 
     // VTOR already set by main.rs (0x34180000).
+
+    // 0. DEV-ONLY: open the debug access port before anything else locks down,
+    // so a debugger can attach to the FSBL on closed/locked parts. No-op on
+    // this open Nucleo. Gated behind `dev_debug` — never in production.
+    #[cfg(feature = "dev_debug")]
+    super::power::enable_dev_debug();
 
     // 1. Enable configurable fault handlers (SHCSR) and clear residual
     // Secure-side stack limits left by Boot ROM. PSPLIM_S in particular
@@ -29,7 +35,7 @@ pub fn init_security() {
         core::ptr::write_volatile(0x5600_4800 as *mut u32, 0xAAAA_u32);
     }
 
-    // 2. SAU init + enable (all Secure — NS regions added in configure_ns_boot)
+    // 2. SAU init + enable (all Secure — NS regions added in configure_untrusted_boot)
     let mut sau_driver = sau::SauDriver::new();
     unsafe {
         sau_driver.init();
@@ -77,7 +83,7 @@ pub fn init_security() {
     }
 }
 
-pub fn configure_ns_boot() {
+pub fn configure_untrusted_boot() {
     use arm::sau;
 
     // 1. Disable Secure SysTick (NS gets its own if needed)
@@ -163,7 +169,13 @@ pub fn configure_ns_boot() {
     }
 }
 
-pub fn jump_to_ns() -> ! {
+pub fn jump_to_untrusted() -> ! {
+    // The very last Secure action before NS. Raise HDPL1→HDPL2 so the
+    // HDPL1 DHUK that wrapped enc_key is no longer derivable by NS or
+    // enclaves. CRYP's already-shared key (KEYVALID) survives the bump, so
+    // runtime enclave decrypt keeps working. Reversible (POR clears HDPL).
+    crate::hdpl::raise_hdpl_to_2();
+
     // Copy the NS host image from XSPI2 (where flash_n657.sh placed it
     // at 0x70080000) into AXISRAM1 via the NS alias 0x24000000. Writing
     // through the NS alias is required: after init_security configured

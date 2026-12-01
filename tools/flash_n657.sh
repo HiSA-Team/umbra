@@ -88,22 +88,12 @@ echo "[1/8] Converting ELF to binary..."
 "$OBJCOPY" -O binary "$BOOT_ELF" "$BOOT_BIN"
 echo "      ${BOOT_BIN} ($(wc -c < "$BOOT_BIN" | tr -d ' ') bytes)"
 
-# Add FSBL header (unsigned, dev mode)
-# -la 0x34180000  : Load address — Boot ROM copies signed image here (AXISRAM2 base)
-# -ep 0x34180641  : Entry point — first Thumb instruction (vector table reset addr +1)
-# -of 0x80000000  : Option flags
-# -align          : 0x400 byte alignment for payload
-echo "[2/8] Adding FSBL header (unsigned, hv 2.3)..."
-"$SIGNING_TOOL" \
-    -bin "$BOOT_BIN" \
-    -nk \
-    -la 0x34180000 \
-    -of 0x80000000 \
-    -t fsbl \
-    -hv 2.3 \
-    -o "$FSBL_TRUSTED" \
-    -dump "$FSBL_TRUSTED" \
-    -align
+# Sign the FSBL (ECDSA-P256, authenticated v2.3 header, -of 0x80000001).
+# Fresh throwaway keys per build; see tools/sign_fsbl_n657.sh. The Boot ROM
+# does not enforce the signature on the BSEC-open board (that needs the OTP
+# close), so a signed image boots identically — this is the FSBL signing pipeline.
+echo "[2/8] Signing FSBL (ECDSA-P256 v2.3, fresh keys)..."
+"${ROOT_DIR}/tools/sign_fsbl_n657.sh" "$BOOT_BIN" "$FSBL_TRUSTED"
 echo "      ${FSBL_TRUSTED} ($(wc -c < "$FSBL_TRUSTED" | tr -d ' ') bytes)"
 
 # Clear TAMP_BKP[0] so FSBL re-runs the encryption oracle.
@@ -136,6 +126,17 @@ echo "[5/8] Flashing FSBL to XSPI2 (0x70000000)..."
     -hardRst \
     -w "$FSBL_TRUSTED" 0x70000000
 
+# Flash FSBL copy 2 to XSPI2 at 0x70040000 (UM3234 §3.5.3: ROM searches FSBL1
+# @0x0 and FSBL2 @0x40000, falling back to FSBL2 if FSBL1 fails to load). Same
+# signed image — the fail-safe second copy. Host @0x70080000 is unaffected
+# (both FSBL slots fit [0x00000, 0x80000)).
+echo "[5b/8] Flashing FSBL copy 2 to XSPI2 (0x70040000)..."
+"$PROGRAMMER" \
+    -c port=SWD mode=HOTPLUG ap=1 \
+    -el "$EXT_LOADER" \
+    -hardRst \
+    -w "$FSBL_TRUSTED" 0x70040000
+
 # Flash host (NS bare-metal) to XSPI2 at 0x70080000.
 # Path B-lite: the bin embeds the enclave (header + protect_enclave.py
 # encrypted code) starting at offset 0x10000, so the enclave header
@@ -159,6 +160,72 @@ else
     echo "[6/8] ERROR: host binary not found at $HOST_BIN"
     echo "      Build host first: cd host/stm32n657/${HOST_APP} && make"
     exit 1
+fi
+
+# for two_enclaves, flash the TWO standalone enclave blobs at distinct XSPI2
+# offsets. Unlike bare_metal (which embeds one enclave inside the host bin),
+# two_enclaves ships ammunition + ndes as SEPARATE protected .bin blobs; the
+# host src/main.c passes these flash addresses to umbra_enclave_create() and
+# runs both sequentially. Both offsets sit inside the 1 MB erased above
+# (0x70000000..0x70100000) and clear of the host (~71 KB at 0x70080000) and
+# the MCE2 region (0x70500000). The addresses MUST match the #defines in
+# host/stm32n657/two_enclaves/src/main.c (AMMUNITION_FLASH_ADDR / NDES_FLASH_ADDR).
+if [ "$HOST_APP" = "two_enclaves" ]; then
+    AMMU_BLOB="${ROOT_DIR}/host/stm32n657/two_enclaves/app/ammunition.bin"
+    NDES_BLOB="${ROOT_DIR}/host/stm32n657/two_enclaves/app/ndes.bin"
+    for pair in "$AMMU_BLOB:0x700A0000" "$NDES_BLOB:0x700C0000"; do
+        blob="${pair%%:*}"
+        addr="${pair##*:}"
+        if [ ! -f "$blob" ]; then
+            echo "[6b/8] ERROR: enclave blob not found at $blob"
+            echo "       Build it first: make -C host/stm32n657/two_enclaves"
+            exit 1
+        fi
+        echo "[6b/8] Flashing enclave blob $(basename "$blob") to XSPI2 ($addr) — $(wc -c < "$blob" | tr -d ' ') bytes..."
+        "$PROGRAMMER" \
+            -c port=SWD mode=HOTPLUG ap=1 \
+            -el "$EXT_LOADER" \
+            -hardRst \
+            -w "$blob" "$addr"
+    done
+fi
+
+# Provision the A/B enclave-update slots (remote attestation + secure update,
+# ADR 013). When UMBRA_ATTEST_SLOTS=1 and ENCLAVE_SLOT_BLOB points at a
+# protect_enclave.py output blob, write it into SLOT_A (0x73D00000) so
+# umbra_enclave_create(0) authenticates it and runs it. SLOT_B (0x73D80000) is
+# filled later by a remote `umbra_enclave_update`. Both slots sit below the
+# state-continuity region (0x73F00000) and outside the 1 MB FSBL/host erase, so
+# provisioning them needs its own erase. Default flows leave this untouched.
+if [ "${UMBRA_ATTEST_SLOTS:-0}" = "1" ]; then
+    SLOT_BLOB="${ENCLAVE_SLOT_BLOB:-}"
+    if [ -z "$SLOT_BLOB" ] || [ ! -f "$SLOT_BLOB" ]; then
+        echo "[6c/8] ERROR: UMBRA_ATTEST_SLOTS=1 but ENCLAVE_SLOT_BLOB not set/found ($SLOT_BLOB)"
+        echo "       Point it at a protect_enclave.py output blob (48-byte UMBR header + blocks)."
+        exit 1
+    fi
+    # Invalidate SLOT_B so create(0) never selects stale data from a previous session.
+    # STM32_Programmer_CLI `-e` takes SECTOR NUMBERS (not addresses); the rest of this
+    # script erases via `-w` (a write auto-erases the 64 KB NOR sector it touches). So
+    # write one 0xFF page to SLOT_B's base — the auto-erase clears the whole sector and
+    # leaves the header at 0xFF (bad magic → not selectable). SLOT_A's blob write below
+    # auto-erases SLOT_A the same way.
+    SLOT_ERASE=/tmp/_n657_slot_erase.bin
+    # 4 KB of 0xFF. (macOS `tr '\0' '\377'` mis-encodes to UTF-8 in a non-C locale, so
+    # use perl for raw bytes.)
+    perl -e 'print "\xff" x 4096' > "$SLOT_ERASE"
+    echo "[6c/8] Invalidating enclave SLOT_B (0x73D80000)..."
+    "$PROGRAMMER" \
+        -c port=SWD mode=HOTPLUG ap=1 \
+        -el "$EXT_LOADER" \
+        -hardRst \
+        -w "$SLOT_ERASE" 0x73D80000
+    echo "[6c/8] Provisioning enclave SLOT_A (0x73D00000) — $(wc -c < "$SLOT_BLOB" | tr -d ' ') bytes..."
+    "$PROGRAMMER" \
+        -c port=SWD mode=HOTPLUG ap=1 \
+        -el "$EXT_LOADER" \
+        -hardRst \
+        -w "$SLOT_BLOB" 0x73D00000
 fi
 
 # for object_detection, flash NPU bytecode at 0x70200000.

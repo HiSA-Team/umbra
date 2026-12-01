@@ -18,6 +18,57 @@ CODE_BLOCK_SIZE = int(os.environ.get("UMBRA_SLOT_SIZE_BYTES", "256"))
 # Size of the metadata header per block (excluding the data itself)
 # We will define this dynamically or fixed.
 
+# Cross-toolchain prefix for objdump/objcopy/nm/readelf. Defaults to the ARM
+# bare-metal triple (STM32 platforms). RISC-V overrides it via
+# UMBRA_CROSS=riscv64-unknown-elf- so the SAME tool serves every target.
+CROSS = os.environ.get("UMBRA_CROSS", "arm-none-eabi-")
+
+# Target architecture, derived from the toolchain prefix. The block split,
+# encryption, metadata, and chained measurement are arch-independent; only the
+# disassembly-driven reachability (Stage 5) and the static-PIE relocation family
+# differ between ARM Thumb and RISC-V.
+IS_RISCV = "riscv" in CROSS
+
+
+def assert_demand_paging_safe(demand_paging, reloc_count):
+    """Refuse demand-paging on a blob with cross-block data references.
+
+    Demand-paging evicts non-entry blocks; a data load to an evicted block
+    would silently read 0xDEDEDEDE (no HW data-read trap on L552) and walk a
+    wild pointer. reloc_count > 0 means such cross-block data refs exist, so we
+    fail the build instead. Only code-only blobs (reloc_count == 0) are allowed.
+    """
+    if demand_paging and reloc_count > 0:
+        sys.exit(
+            f"Error: UMBRA_DEMAND_PAGING set but blob has {reloc_count} "
+            f"cross-block data references (reloc_count > 0); not safe for "
+            f"demand-paging mode (only code-only benches with reloc_count == 0)."
+        )
+
+
+# RISC-V control-flow mnemonics with a STATIC target (the reachability edge).
+# jalr/jr/ret/c.jr/c.jalr are indirect (no statically-known target) → excluded.
+# jal/c.jal are calls (they return → the block also falls through).
+RISCV_BRANCH_MNEMONICS = {
+    "jal", "j", "c.j", "c.jal",
+    "beq", "bne", "blt", "bge", "bltu", "bgeu",
+    "beqz", "bnez", "blez", "bgez", "bltz", "bgtz",
+    "bgt", "ble", "bgtu", "bleu",
+    "c.beqz", "c.bnez",
+}
+# RISC-V instructions that END a block's control flow (no fall-through to the
+# next block). Unconditional jumps + returns; `jal`/`c.jal` (calls) DO fall
+# through, conditional branches DO fall through.
+RISCV_UNCOND_MNEMONICS = {"j", "c.j", "jr", "c.jr", "ret", "tail", "mret"}
+
+
+def _is_branch(mnem):
+    """Does `mnem` carry a static intra-enclave control-flow edge?"""
+    if IS_RISCV:
+        return mnem in RISCV_BRANCH_MNEMONICS
+    # ARM Thumb: b/bl/bx/beq/... and the c* conditionals.
+    return mnem.startswith("b") or mnem.startswith("c") or "bl" in mnem
+
 def run_cmd(args):
     """Run a subprocess command and return output."""
     try:
@@ -32,7 +83,7 @@ def run_cmd(args):
 
 def get_section_info(elf_path, section_name):
     """Get section offset, size, and address using objdump."""
-    output = run_cmd(["arm-none-eabi-objdump", "-h", elf_path])
+    output = run_cmd([f"{CROSS}objdump", "-h", elf_path])
     # Idx Name Size VMA LMA File off Algn
     #  1 .app.enclave_code 00000400 ...
     for line in output.splitlines():
@@ -49,7 +100,7 @@ def get_section_info(elf_path, section_name):
 def extract_section(elf_path, section_name, output_file):
     """Extract section content to a file."""
     run_cmd([
-        "arm-none-eabi-objcopy",
+        f"{CROSS}objcopy",
         "-O", "binary",
         f"--only-section={section_name}",
         elf_path,
@@ -59,7 +110,7 @@ def extract_section(elf_path, section_name, output_file):
 def update_section(elf_path, section_name, input_file):
     """Update section content from a file."""
     run_cmd([
-        "arm-none-eabi-objcopy",
+        f"{CROSS}objcopy",
         "--update-section", f"{section_name}={input_file}",
         elf_path
     ])
@@ -92,7 +143,7 @@ def extract_static_pie_reloc_vmas(elf_path, section_name, section_vma, section_b
     R_ARM_BASE_PREL — those are PC-relative encodings and resolve
     correctly at runtime without any fixup.
     """
-    output = run_cmd(["arm-none-eabi-readelf", "-W", "-r", elf_path])
+    output = run_cmd([f"{CROSS}readelf", "-W", "-r", elf_path])
     rel_section_header = f".rel{section_name}"
     in_target = False
     vmas = set()
@@ -135,7 +186,7 @@ def parse_disassembly(elf_path, section_name):
         instructions: list of (addr, size, mnemonic, op_str, bytes)
         labels: dict of addr -> name
     """
-    cmd = ["arm-none-eabi-objdump", "-d", f"--section={section_name}", elf_path]
+    cmd = [f"{CROSS}objdump", "-d", f"--section={section_name}", elf_path]
     output = run_cmd(cmd)
     
     instructions = []
@@ -207,7 +258,7 @@ def encrypt_block(data, key):
 def load_symbols(elf_path):
     """Load symbols from ELF using nm, including local symbols."""
     # -a: debug-syms, -n: numeric sort
-    output = run_cmd(["arm-none-eabi-nm", "-a", "-n", elf_path])
+    output = run_cmd([f"{CROSS}nm", "-a", "-n", elf_path])
 
     syms = {}
     for line in output.splitlines():
@@ -222,11 +273,88 @@ def load_symbols(elf_path):
                 pass
     return syms
 
+def flat_protect(elf_file, key_file):
+    """Single-block "flat" EFB for the RISC-V monitor (set UMBRA_CROSS=riscv64-
+    unknown-elf-). Encrypt the whole `._enclave_code` with AES-128-CTR, measure
+    the CIPHERTEXT (encrypt-then-MAC), patch the 48-byte `._enclave_header`
+    (code_size@10, hmac@16), and write the ciphertext back into the ELF.
+
+    No block container / reachability / relocations: the riscv enclave is a
+    single PC-relative block. The monitor (`secure_kernel::create`) verifies
+    HMAC(MASTER_KEY, ciphertext), then AES-128-CTR-decrypts in the Secure ESS
+    before executing — the same encrypt-then-MAC ordering as the ARM EFB path,
+    reusing this tool's `encrypt_block` + ENC_KEY_LABEL KDF.
+    """
+    with open(key_file, "rb") as f:
+        master_key = f.read(32)
+    enc_key = hmac.new(master_key, b"umbra-enc-v1", hashlib.sha256).digest()[:16]
+
+    if not get_section_info(elf_file, "._enclave_code"):
+        print("Error: ._enclave_code section not found")
+        sys.exit(1)
+
+    with tempfile.TemporaryDirectory(prefix="umbra_flat_") as d:
+        pt = os.path.join(d, "pt.bin")
+        extract_section(elf_file, "._enclave_code", pt)
+        with open(pt, "rb") as f:
+            plain = f.read()
+
+        cipher = encrypt_block(plain, enc_key)  # AES-128-CTR over the whole code
+        if len(cipher) != len(plain):
+            print(f"Error: ciphertext length {len(cipher)} != plaintext {len(plain)}")
+            sys.exit(1)
+        mac = hmac.new(master_key, cipher, hashlib.sha256).digest()
+
+        ct = os.path.join(d, "ct.bin")
+        with open(ct, "wb") as f:
+            f.write(cipher)
+        update_section(elf_file, "._enclave_code", ct)
+
+        hdr = os.path.join(d, "hdr.bin")
+        extract_section(elf_file, "._enclave_header", hdr)
+        with open(hdr, "rb") as f:
+            hb = bytearray(f.read())
+        if len(hb) < 48:
+            print(f"Error: header too small ({len(hb)} bytes)")
+            sys.exit(1)
+        struct.pack_into("<I", hb, 10, len(cipher))  # code_size
+        hb[16:48] = mac                               # hmac
+        with open(hdr, "wb") as f:
+            f.write(hb)
+        update_section(elf_file, "._enclave_header", hdr)
+
+    print(f"[Protect] flat: enc_key={enc_key.hex()} measurement={mac.hex()} "
+          f"over {len(cipher)} ciphertext bytes")
+
+
+ENCVER_LABEL = b"umbra-encver-v1"
+
+
+def version_tag(bm: bytes, author_id: int, version: int) -> bytes:
+    """Bind (author_id, version) to the block measurement BM by a trailing HMAC.
+    MUST match the kernel's version-derivation. The result replaces the stamped
+    measurement ONLY when UMBRA_VERSION_BIND=1; the version is never written in
+    clear, so it cannot be tampered without breaking this tag."""
+    return hmac.new(
+        bm, ENCVER_LABEL + struct.pack("<II", author_id, version), hashlib.sha256
+    ).digest()
+
+
 def main():
     # Strip optional flags out of argv so the positional parsing below is
-    # unchanged. Only flag for now: --hmac-over-plaintext (L562 path).
+    # unchanged. Flags: --hmac-over-plaintext (L562 path), --flat (RISC-V
+    # single-block path).
     argv = [a for a in sys.argv[1:] if not a.startswith("--")]
     hmac_over_plaintext = "--hmac-over-plaintext" in sys.argv[1:]
+    flat_mode = "--flat" in sys.argv[1:]
+
+    # RISC-V single-block path: `protect_enclave.py --flat <elf_file> <key_file>`.
+    if flat_mode:
+        if len(argv) < 2:
+            print("Usage: protect_enclave.py --flat <elf_file> <key_file>")
+            sys.exit(1)
+        flat_protect(argv[0], argv[1])
+        return
 
     if len(argv) < 3:
         print("Usage: protect_enclave.py [--hmac-over-plaintext] <elf_file> <main_c> <key_file> [obj_dir]")
@@ -395,10 +523,15 @@ def main():
 
         block = blocks[blk_idx]
 
-        _check_pc_rel(ins, addr, blk_idx)
+        # PC-relative cross-block DATA access check is ARM-specific (ldr [pc],
+        # adr, add pc). RISC-V materializes addresses via auipc+offset; that
+        # detection is deferred, so skip the ARM probe on RISC-V (it never
+        # matches RISC-V mnemonics anyway).
+        if not IS_RISCV:
+            _check_pc_rel(ins, addr, blk_idx)
 
-        # Check for BRANCHES
-        if ins['mnemonic'].startswith('b') or ins['mnemonic'].startswith('c') or 'bl' in ins['mnemonic']:
+        # Check for BRANCHES (static intra-enclave control-flow edges).
+        if _is_branch(ins['mnemonic']):
             target_val = None
             
             # Strategy 1: Check for Symbol Label in Disassembly (Compiler CFG)
@@ -483,12 +616,18 @@ def main():
                 # bx (if not linking)
                 # pop {..., pc}
                 
-                is_uncond_b = mnem in ['b', 'b.n', 'b.w']
-                is_return_pop = 'pop' in mnem and 'pc' in op_str
-                is_return_bx = mnem == 'bx' # usually bx lr
-                
-                if is_uncond_b or is_return_pop or is_return_bx:
-                    needs_fallthrough = False
+                if IS_RISCV:
+                    # Unconditional jump or return ends the block's flow; calls
+                    # (jal/c.jal) and conditional branches fall through.
+                    if mnem in RISCV_UNCOND_MNEMONICS:
+                        needs_fallthrough = False
+                else:
+                    is_uncond_b = mnem in ['b', 'b.n', 'b.w']
+                    is_return_pop = 'pop' in mnem and 'pc' in op_str
+                    is_return_bx = mnem == 'bx' # usually bx lr
+
+                    if is_uncond_b or is_return_pop or is_return_bx:
+                        needs_fallthrough = False
                     
                 # Note: 'bl' (Branch with Link) returns, so it FALLS THROUGH effectively.
                 # Conditional branches (bne, beq) FALL THROUGH.
@@ -580,34 +719,45 @@ def main():
             'reachable_display': list(blk['reachable']),
         })
 
-    # Pass 2: Simulate the kernel's BFS fold order. Mirrors api_impl.rs's
-    # `umbra_enclave_create_imp` lines 100-159 — start at block 0, walk
-    # reachables in meta order (already sorted), skipping visited and
-    # out-of-range entries. Folding chain in this order is fix #4 from prior
-    # session findings; without it, host folds [0..num_blocks-1] in numeric
-    # order while kernel folds only the BFS-reachable subset, causing
-    # chained-measurement FAIL whenever the call graph leaves any block
-    # un-reached (e.g. prime's block 2 when block 1 ends with `pop {pc}`
-    # and has no branch to block 2).
+    # Pass 2: fold the chained measurement in the SAME order the target kernel
+    # recomputes it at create — otherwise the stamped HMAC never matches.
+    #
+    #   * L552/L562 kernels BFS-walk from block 0 (their `umbra_enclave_create_imp`
+    #     has an explicit reachability queue) and fold ONLY the BFS-reached subset.
+    #   * The N657 kernel folds EVERY block in plain numeric order 0..num_blocks-1
+    #     (api_impl.rs `umbra_enclave_create_imp` — no BFS). Select this with
+    #     UMBRA_NUMERIC_FOLD=1 (set by settings.sh for N657).
+    #
+    # Without the numeric option, any enclave whose call graph leaves a block
+    # un-reached by BFS (e.g. ammunition: 23 unreached blocks; prime's block 2 when
+    # block 1 ends `pop {pc}`) mismatches the N657 numeric recompute → chained-
+    # measurement FAIL. fib passes on either path only because its BFS order
+    # happens to equal numeric order.
     if chained_mode:
-        bfs_visit_order = []
-        bfs_visited = {0}
-        bfs_queue = [0]
-        while bfs_queue:
-            idx = bfs_queue.pop(0)
-            bfs_visit_order.append(idx)
-            for r in per_block[idx]['reachable_in_meta']:
-                if r not in bfs_visited and r < num_blocks:
-                    bfs_visited.add(r)
-                    bfs_queue.append(r)
+        numeric_fold = os.environ.get("UMBRA_NUMERIC_FOLD", "0") == "1"
+        if numeric_fold:
+            fold_order = list(range(num_blocks))
+        else:
+            bfs_visited = {0}
+            bfs_queue = [0]
+            fold_order = []
+            while bfs_queue:
+                idx = bfs_queue.pop(0)
+                fold_order.append(idx)
+                for r in per_block[idx]['reachable_in_meta']:
+                    if r not in bfs_visited and r < num_blocks:
+                        bfs_visited.add(r)
+                        bfs_queue.append(r)
 
-        for idx in bfs_visit_order:
+        for idx in fold_order:
             chain_state = hmac.new(chain_state, per_block[idx]['binding_input'], hashlib.sha256).digest()
 
-        if bfs_visit_order != list(range(num_blocks)):
-            print(f"[Protect] BFS chain fold order: {bfs_visit_order} "
+        if numeric_fold:
+            print(f"[Protect] Numeric chain fold (N657): all {num_blocks} blocks 0..{num_blocks - 1}")
+        elif fold_order != list(range(num_blocks)):
+            print(f"[Protect] BFS chain fold order: {fold_order} "
                   f"(numeric would be {list(range(num_blocks))})")
-            unreached = sorted(set(range(num_blocks)) - set(bfs_visit_order))
+            unreached = sorted(set(range(num_blocks)) - set(fold_order))
             if unreached:
                 print(f"[Protect] Unreached-by-BFS blocks (NOT in chain): {unreached}")
 
@@ -652,9 +802,21 @@ def main():
     with open(_tmp_code_path, "rb") as f:
         _code_snapshot_bytes = f.read()
     os.remove(_tmp_code_path)
-    abs32_vmas = extract_static_pie_reloc_vmas(
-        elf_file, "._enclave_code", start_addr, _code_snapshot_bytes
-    )
+    if IS_RISCV:
+        # RISC-V: the only absolute slots are R_RISCV_32 (data pointers/function
+        # tables). GOT_HI20/PCREL/CALL_PLT are PC-relative — the whole blob moves
+        # together, so they need no fixup. readelf prints each offset as a VMA.
+        _rv_relocs = run_cmd([f"{CROSS}readelf", "-W", "-r", elf_file])
+        abs32_vmas = sorted({
+            int(p[0], 16)
+            for line in _rv_relocs.splitlines()
+            for p in [line.split()]
+            if len(p) >= 3 and p[2] == "R_RISCV_32"
+        })
+    else:
+        abs32_vmas = extract_static_pie_reloc_vmas(
+            elf_file, "._enclave_code", start_addr, _code_snapshot_bytes
+        )
     # readelf prints each R_ARM_ABS32 offset as a VMA (compile-time virtual
     # address). The kernel works with PLAINTEXT-RELATIVE offsets (0-indexed
     # from `_enclave_code_start`, i.e. block 0's first byte), so we
@@ -674,7 +836,10 @@ def main():
             continue
         reloc_entries.append(off)
     reloc_count = len(reloc_entries)
-    print(f"[Protect] Static-PIE relocs (R_ARM_ABS32 + R_ARM_GOT_BREL): "
+    demand_paging = os.environ.get("UMBRA_DEMAND_PAGING", "0") == "1"
+    assert_demand_paging_safe(demand_paging, reloc_count)
+    _reloc_family = "R_RISCV_32" if IS_RISCV else "R_ARM_ABS32 + R_ARM_GOT_BREL"
+    print(f"[Protect] Static-PIE relocs ({_reloc_family}): "
           f"{reloc_count} entries (plaintext-relative offsets, fixed up at block install).")
 
     # Pack the reloc table — `[u32 offset_0][u32 offset_1]...`. Append
@@ -727,6 +892,15 @@ def main():
         # runtime, but we still populate it with a stable digest for tooling.
         if chained_mode:
             measurement = chain_state
+            # Enclave anti-rollback (gated, default OFF). When UMBRA_VERSION_BIND=1,
+            # bind (author_id, version) into the measurement by a trailing fold so the
+            # kernel can DERIVE the version (never stored in clear). Default OFF keeps
+            # L552/L562/RISC-V blobs byte-identical (their kernels compare the plain
+            # chain value).
+            if os.environ.get("UMBRA_VERSION_BIND") == "1":
+                _author_id = int(os.environ.get("UMBRA_AUTHOR_ID", "0"))
+                _enclave_version = int(os.environ.get("UMBRA_ENCLAVE_VERSION", "1"))
+                measurement = version_tag(measurement, _author_id, _enclave_version)
         else:
             measurement = hmac.new(hmac_key, final_blob, hashlib.sha256).digest()
         print(f"[Protect] Enclave Measurement ({mode_label}): {measurement.hex()}")

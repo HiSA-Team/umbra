@@ -12,6 +12,28 @@ umbra-error = { path = "../../crates/umbra-error" }
 # Re-export shims in `src/kernel/src/*` preserve every existing
 # `use kernel::...` call site.
 umbra-api   = { path = "../../crates/umbra-api" }
+# ESS cache logic carved into a verifiable leaf crate (issue #58). Re-exported
+# by `common::ess` so every existing call site is unchanged; platform features
+# are forwarded below so the per-board ESS address map still matches the silicon.
+umbra-ess-core = { path = "../../crates/umbra-ess-core", default-features = false }
+# Root-of-Trust measurement logic carved into a verifiable leaf crate:
+# KeyGenerator delegates here. Generic over CryptoEngine; the kernel keeps
+# its `&mut dyn` dispatch by instantiating at `dyn CryptoEngine`.
+umbra-rot-core = { path = "../../crates/umbra-rot-core" }
+# Memory-layout logic carved into a verifiable leaf crate (issue #58); re-exported
+# by `common::memory_layout`.
+umbra-mem-core = { path = "../../crates/umbra-mem-core" }
+# Secure enclave-update parsing/authentication + A/B slot selection, carved into a
+# verifiable leaf crate (issue #58) and PROVED in Coq (P3 bounds-safety,
+# P4 anti-rollback). `key_storage_server::enclave_update` is a thin closure→trait
+# shim over it, so the firmware executes the proved code and every existing
+# `kernel::key_storage_server::enclave_update::…` call site is unchanged.
+umbra-update-core = { path = "../../crates/umbra-update-core" }
+# The blob-body half of that update: the chained measurement whose root is the
+# authenticated `header.hmac`. Carved into a verifiable leaf crate and PROVED in
+# Coq (coverage, the body-pinning target theorem, and the composition with P2).
+# `key_storage_server::blob_chain` re-exports it.
+umbra-chain-core = { path = "../../crates/umbra-chain-core" }
 
 # Property-based tests for invariants in `common::ess` and related
 # subsystems. Dev-dependency only, so the firmware (`thumbv8m`)
@@ -26,8 +48,9 @@ proptest = "1"
 # the silicon's memory map. Default keeps the historical L552 selection so
 # kernel-alone `cargo check` succeeds.
 default = ["platform-l552"]
-platform-l552 = []
-platform-n657 = []
+platform-l552 = ["umbra-ess-core/platform-l552"]
+platform-n657 = ["umbra-ess-core/platform-n657"]
+platform-riscv32 = ["umbra-ess-core/platform-riscv32"]
 
 cache-zero-mode = []
 

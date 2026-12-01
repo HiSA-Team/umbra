@@ -23,7 +23,11 @@
 use kernel::memory_protection_server::memory_guard::MemorySecurityGuardTrait;
 
 mod api_impl;
+#[cfg(feature = "enclave_version_bind")]
+mod antirollback;
 mod crypto_impl;
+mod dhuk_provision;
+mod hdpl;
 mod secure_kernel;
 // the NSC veneer `umbra_bench_dump` references `umbra_bench_dump_imp`
 // regardless of the feature flag — without bench-eval enabled, the
@@ -34,6 +38,10 @@ mod bench_eval;
 mod boot_measurements;
 mod handlers;
 mod key_derivation;
+// Async speculative prefetch engine (background HPDMA1 load + TC IRQ + PendSV install).
+mod prefetch;
+#[cfg(feature = "interenclave_overlay")]
+mod overlay_chain;
 mod master_key;
 mod raw_print;
 // `validator` module implements per-block HMAC + decrypt validation used at
@@ -100,8 +108,8 @@ pub unsafe fn secure_boot() -> ! {
         }
     }
 
-    platform.configure_ns_boot();
-    platform.jump_to_ns();
+    platform.configure_untrusted_boot();
+    platform.jump_to_untrusted();
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
@@ -113,6 +121,15 @@ extern "C" {
 // DMA IRQ handlers — referenced by the startup_n657.s vector table. No-ops
 // on N657 because the boot path does not drive DMA-completion interrupts.
 fn handle_dma_irq(_channel: usize) {}
+
+// SAES1 completion IRQ (issue #45). The DHUK wrap/share CCF waits are
+// interrupt-driven via `CryptoWait`; this ISR records completion, clears CCF,
+// and disables the CCF enable until the next arm(). Placed at vector slot 36
+// (SAES_IRQn) by startup_n657.s.
+#[no_mangle]
+pub extern "C" fn SAES1_IRQHandler() {
+    drivers::crypto_wait::on_saes_irq();
+}
 
 #[no_mangle]
 pub extern "C" fn DMA1_Channel1_Handler() {

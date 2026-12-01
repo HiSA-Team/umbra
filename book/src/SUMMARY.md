@@ -29,6 +29,7 @@
 - [Boot Flow](architecture/boot-flow.md)
 - [FSBL Boot (STM32N6)](architecture/fsbl-boot.md)
 - [Enclave Swap Space](architecture/ess-model.md)
+- [Remote Attestation & Secure Update](architecture/remote-attestation.md)
 
 # Design Decisions
 
@@ -41,6 +42,13 @@
 - [ADR 005 — NSC Boundary](decisions/005-nsc-boundary.md)
 - [ADR 006 — Master-Key Chain of Trust](decisions/006-master-key-chain.md)
 - [ADR 007 — Panic Policy](decisions/007-panic-policy.md)
+- [ADR 008 — RISC-V SPMP Arbitration](decisions/008-riscv-spmp-arbitration.md)
+- [ADR 009 — State Continuity Power-Session Boundary](decisions/009-state-continuity-power-session-boundary.md)
+- [ADR 010 — State-Continuity Commit (root-in-anchor)](decisions/010-state-continuity-commit-reconciliation.md)
+- [ADR 011 — Enclave Eviction Feasibility](decisions/011-enclave-eviction-feasibility.md)
+- [ADR 012 — Remote Attestation](decisions/012-remote-attestation.md)
+- [ADR 013 — Secure Enclave Update (A/B slots)](decisions/013-ab-enclave-update.md)
+- [ADR 014 — Console UART for Enclaves](decisions/014-enclave-console-uart.md)
 
 # Supported Hardware
 

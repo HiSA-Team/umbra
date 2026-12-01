@@ -59,28 +59,56 @@ echo -e '  \/__/     \/__/     \/__/     \|__|     \/__/  '
 echo -e ""
 echo -e "${BOLD}Checking for dependencies${VANILLA}"
 
+export MCU_VARIANT=${MCU_VARIANT:-stm32n657}
+
 # Required dependencies (modify these accordingly to your locations)
 export CARGO=cargo
-export GCC_PREFIX=arm-none-eabi-
-export CC=${GCC_PREFIX}gcc
-export LD=${GCC_PREFIX}ld
-export OBJDUMP=${GCC_PREFIX}objdump
-export OBJCOPY=${GCC_PREFIX}objcopy
-export GDB=${GCC_PREFIX}gdb
-export GDBGUI=gdbgui
-# STM32_Programmer_CLI shipped with STM32CubeIDE. Override on non-macOS via
-# `export FLASHER=/path/to/STM32_Programmer_CLI` before sourcing this script.
-export FLASHER="${FLASHER:-/Applications/STM32CubeIDE.app/Contents/Eclipse/plugins/com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.macos64_2.2.100.202412061334/tools/bin/STM32_Programmer_CLI}"
-export OPENOCD=openocd
-export AR=${GCC_PREFIX}ar
 
-DEPENDENCIES=(
-    ${CARGO} 
-    ${CC} ${LD} ${OBJDUMP} ${OBJCOPY}
-    ${GDB} ${GDBGUI}
-    ${FLASHER}
-    ${OPENOCD}
-)
+if [ "$MCU_VARIANT" = "riscv32" ]; then
+    # ── RISC-V RV32 (QEMU virt) toolchain ──────────────────────────────
+    export GCC_PREFIX=riscv64-unknown-elf-
+    export CC=${GCC_PREFIX}gcc
+    export LD=${GCC_PREFIX}ld
+    export OBJDUMP=${GCC_PREFIX}objdump
+    export OBJCOPY=${GCC_PREFIX}objcopy
+    export GDB=${GCC_PREFIX}gdb
+    export AR=${GCC_PREFIX}ar
+    # SPMP-patched qemu-system-riscv32 (built by tools/qemu-spmp).
+    export QEMU="${QEMU:-${ROOT_DIR}/tools/qemu-spmp/install/bin/qemu-system-riscv32}"
+    # Python for the enclave signer (sign_enclave.py).
+    export PYTHON="${PYTHON:-/opt/miniconda3/bin/python}"
+
+    # GDB is only needed for the opt-in QEMU_DEBUG=1 launch, so it is NOT a
+    # required dependency here (riscv64-unknown-elf-gdb or gdb-multiarch).
+    DEPENDENCIES=(
+        ${CARGO}
+        ${CC} ${OBJCOPY}
+        ${QEMU}
+        ${PYTHON}
+    )
+else
+    # ── STM32 (ARM Cortex-M33/M55) toolchain ───────────────────────────
+    export GCC_PREFIX=arm-none-eabi-
+    export CC=${GCC_PREFIX}gcc
+    export LD=${GCC_PREFIX}ld
+    export OBJDUMP=${GCC_PREFIX}objdump
+    export OBJCOPY=${GCC_PREFIX}objcopy
+    export GDB=${GCC_PREFIX}gdb
+    export GDBGUI=gdbgui
+    # STM32_Programmer_CLI shipped with STM32CubeIDE. Override on non-macOS via
+    # `export FLASHER=/path/to/STM32_Programmer_CLI` before sourcing this script.
+    export FLASHER="${FLASHER:-/Applications/STM32CubeIDE.app/Contents/Eclipse/plugins/com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.macos64_2.2.100.202412061334/tools/bin/STM32_Programmer_CLI}"
+    export OPENOCD=openocd
+    export AR=${GCC_PREFIX}ar
+
+    DEPENDENCIES=(
+        ${CARGO}
+        ${CC} ${LD} ${OBJDUMP} ${OBJCOPY}
+        ${GDB} ${GDBGUI}
+        ${FLASHER}
+        ${OPENOCD}
+    )
+fi
 
 for dep in "${DEPENDENCIES[@]}"; do
     dep_bin=$(basename "$dep")
@@ -154,9 +182,34 @@ elif [ "$MCU_VARIANT" = "stm32l562" ]; then
     echo -e "${SUCCESS}[mcu_selection] Selected STM32L562 (HW AES Enabled)${VANILLA}"
 elif [ "$MCU_VARIANT" = "stm32n657" ]; then
     export MCU=stm32n657
-    export BOOT_FEATURES=""
     export BOOT_CRATE_NAME=umbra-n657-boot
-    echo -e "${SUCCESS}[mcu_selection] Selected STM32N657 (Cortex-M55, NUCLEO-N657X0-Q)${VANILLA}"
+    # Enclave anti-rollback (N657-gated — the SHARED protect_enclave.py trailing
+    # fold must NOT reach L552/L562/RISC-V, whose kernels do the legacy finalize
+    # and would mismatch). Enabled by default here; override per build, e.g.
+    # `UMBRA_ENCLAVE_VERSION=1 ./rebuild_all.sh` for the rollback negative test,
+    # or `UMBRA_VERSION_BIND=0 ./rebuild_all.sh` for the legacy path.
+    export UMBRA_VERSION_BIND=${UMBRA_VERSION_BIND:-1}
+    export UMBRA_AUTHOR_ID=${UMBRA_AUTHOR_ID:-1}
+    export UMBRA_ENCLAVE_VERSION=${UMBRA_ENCLAVE_VERSION:-2}
+    # The N657 kernel folds the chained measurement in plain NUMERIC block order
+    # (api_impl.rs `umbra_enclave_create_imp` — no BFS), unlike L552/L562 which
+    # BFS-walk. protect_enclave.py must sign in the same order or any enclave with
+    # a block un-reached by BFS (e.g. ammunition) hits `chained-measurement FAIL`.
+    # N657-only; L552/L562/RISC-V keep the default BFS fold.
+    export UMBRA_NUMERIC_FOLD=${UMBRA_NUMERIC_FOLD:-1}
+    if [ "$UMBRA_VERSION_BIND" = "1" ]; then
+        export BOOT_FEATURES="--features enclave_version_bind"
+    else
+        export BOOT_FEATURES=""
+    fi
+    echo -e "${SUCCESS}[mcu_selection] Selected STM32N657 (Cortex-M55, NUCLEO-N657X0-Q) [version_bind=${UMBRA_VERSION_BIND} author=${UMBRA_AUTHOR_ID} v=${UMBRA_ENCLAVE_VERSION}]${VANILLA}"
+elif [ "$MCU_VARIANT" = "riscv32" ]; then
+    export MCU=riscv32
+    export BOOT_FEATURES=""
+    export BOOT_CRATE_NAME=umbra-riscv32-boot
+    # The monitor's `[[bin]]` name (the ELF under the workspace target dir).
+    export BOOT_BIN_NAME=umbra-rv32
+    echo -e "${SUCCESS}[mcu_selection] Selected RISC-V RV32 (QEMU virt, M/S/U + PMP/SPMP)${VANILLA}"
 else
     echo -e "${FAILURE}[mcu_selection] Unknown MCU_VARIANT: $MCU_VARIANT${VANILLA}"
     return 1
@@ -173,6 +226,137 @@ if [ "$UMBRA_BENCHMARK" = "1" ]; then
     echo -e "${SUCCESS}[benchmark] CHES26 EFB crypto benchmark ENABLED${VANILLA}"
 fi
 
+# Append the N657 dev-debug feature if requested (set by `cargo xtask flash
+# n657`). Opens the Cortex-M55 debug access port from the FSBL. N657-only —
+# the `dev_debug` feature exists only on the umbra-n657-boot crate.
+if [ "$UMBRA_DEV_DEBUG" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features dev_debug"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},dev_debug"
+    fi
+    echo -e "${SUCCESS}[dev_debug] FSBL debug access port ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: on-chip state-continuity proof-slice probe. Enable with
+# `UMBRA_STATE_PROBE=1 cargo xtask flash n657` (or before ./rebuild_all.sh). Runs the
+# checkpoint/restore loop on real TAMP + HASH at boot and prints [state-probe] over
+# UART. N657-only; never ship.
+if [ "${UMBRA_STATE_PROBE:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features state_continuity_probe"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},state_continuity_probe"
+    fi
+    echo -e "${SUCCESS}[state-probe] on-chip state-continuity probe ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: on-chip XSPI2 write-path bring-up probe. Enable with
+# `UMBRA_XSPI_PROBE=1 UMBRA_VERSION_BIND=0 cargo xtask flash n657`. Prints [XP] over
+# UART. N657-only; never ship.
+if [ "${UMBRA_XSPI_PROBE:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features xspi_write_probe"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},xspi_write_probe"
+    fi
+    echo -e "${SUCCESS}[xspi-probe] on-chip XSPI2 write-path probe ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: runtime-integration demo — the REAL enclave checkpoint/restore module
+# driven with the REAL device state_root across a reset. Enable with
+# `UMBRA_STATE_DEMO=1 cargo xtask flash n657`. Prints [RD] over UART. N657-only; never ship.
+if [ "${UMBRA_STATE_DEMO:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features state_runtime_demo"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},state_runtime_demo"
+    fi
+    echo -e "${SUCCESS}[state-demo] enclave state runtime-integration demo ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: pause the enclave at its first cold block checkpoint so the resume across a
+# reset is observable by hand. Enable with `UMBRA_CKPT_RESET_DEMO=1 cargo xtask flash
+# n657`. Prints [SC] cold checkpoint ... press RST. Never ship.
+if [ "${UMBRA_CKPT_RESET_DEMO:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features checkpoint_reset_demo"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},checkpoint_reset_demo"
+    fi
+    echo -e "${SUCCESS}[ckpt-reset-demo] pause at first block checkpoint for RST ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: probe the RISAF data-read trap (safe-eviction primitive). Enable with
+# `UMBRA_EVICTION_PROBE=1 cargo xtask flash n657`. Protects a 4KB scratch + reads it →
+# the fault dump reveals BusFault vs SecureFault. HALTS on the fault. N657-only; never ship.
+if [ "${UMBRA_EVICTION_PROBE:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features eviction_probe"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},eviction_probe"
+    fi
+    echo -e "${SUCCESS}[eviction-probe] RISAF data-trap probe ENABLED (halts on fault; do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: MPU hide+restore eviction probe. Enable with
+# `UMBRA_MPU_EVICT_PROBE=1 cargo xtask flash n657`. Hides the enclave entry block via MPU;
+# the first fetch faults MemManage → handler restores + resumes. Prints [MPU-EVICT] restore.
+# Enclave should still finish R0=0x72CA33A8. N657-only; never ship.
+if [ "${UMBRA_MPU_EVICT_PROBE:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features mpu_evict_probe"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},mpu_evict_probe"
+    fi
+    echo -e "${SUCCESS}[mpu-evict-probe] MPU hide+restore eviction probe ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: inter-enclave eviction round-trip. Enable with
+# `UMBRA_INTERENCLAVE_EVICT=1 cargo xtask flash n657`. Evicts the enclave EFBC->ESS via async
+# DMA, scrambles it, restores it; the enclave must still finish R0=0x72CA33A8. Prints
+# [INTER-EVICT]. N657-only; never ship.
+if [ "${UMBRA_INTERENCLAVE_EVICT:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features interenclave_evict"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},interenclave_evict"
+    fi
+    echo -e "${SUCCESS}[interenclave-evict] EFBC<->ESS eviction round-trip ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# DEV-ONLY: async ESS-miss demonstrator. Enable with
+# `UMBRA_ASYNC_ESS_MISS=1 cargo xtask flash n657`. Evicts the enclave's back half to a backing
+# + MPU-hides it, then async-restores it in the BACKGROUND while the enclave runs its front
+# half — the async engine driving a real block recovery under a running enclave, with a
+# synchronous MemManage fallback if the enclave outruns it. Prints [ASYNC-ESS] (hits/faults);
+# the enclave must still finish R0=0x72CA33A8. N657-only; never ship.
+if [ "${UMBRA_ASYNC_ESS_MISS:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features async_ess_miss"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},async_ess_miss"
+    fi
+    echo -e "${SUCCESS}[async-ess-miss] async prefetch under running enclave ENABLED (do NOT ship)${VANILLA}"
+fi
+
+# Inter-enclave OVERLAY: the N657 kernel time-multiplexes the 16 KB EFBC across live enclaves
+# AUTOMATICALLY — `interenclave_overlay` is in the boot crate's default features, so no build
+# flag is needed. It is a no-op for single-enclave hosts and an automatic evict/restore swap
+# when a second enclave is created into the full window. The two_enclaves host always drives it
+# (its Makefile defines -DUMBRA_OVERLAY unconditionally).
+
+# Force the overlay SysTick switch fully synchronous (bisection aid for the async chain).
+# Enable with `UMBRA_OVERLAY_SYNC_SWITCH=1` alongside UMBRA_INTERENCLAVE_OVERLAY=1.
+if [ "${UMBRA_OVERLAY_SYNC_SWITCH:-0}" = "1" ] && [ "$MCU_VARIANT" = "stm32n657" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features overlay_sync_switch"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},overlay_sync_switch"
+    fi
+    echo -e "${SUCCESS}[overlay-sync-switch] overlay switch forced SYNCHRONOUS (bisection)${VANILLA}"
+fi
+
 export UMBRA_CACHE_ZERO_MODE=${UMBRA_CACHE_ZERO_MODE:-0}
 if [ "$UMBRA_CACHE_ZERO_MODE" = "1" ]; then
     if [ -z "$BOOT_FEATURES" ]; then
@@ -181,6 +365,13 @@ if [ "$UMBRA_CACHE_ZERO_MODE" = "1" ]; then
         export BOOT_FEATURES="${BOOT_FEATURES},cache-zero-mode"
     fi
     echo -e "${SUCCESS}[cache-zero-mode] ESS=0 mode ENABLED${VANILLA}"
+fi
+if [ "${UMBRA_DEMAND_PAGING:-0}" = "1" ]; then
+    if [ -z "$BOOT_FEATURES" ]; then
+        export BOOT_FEATURES="--features demand-paging"
+    else
+        export BOOT_FEATURES="${BOOT_FEATURES},demand-paging"
+    fi
 fi
 
 # runtime instrumentation
@@ -218,7 +409,12 @@ if [ "$UMBRA_SPECULATION" = "0" ]; then
     echo -e "${SUCCESS}[umbra-speculation] G3 prefetch DISABLED (spec=off cell)${VANILLA}"
 fi
 
-if [ "$MCU_VARIANT" = "stm32n657" ]; then
+if [ "$MCU_VARIANT" = "riscv32" ]; then
+    # The monitor is loaded at RAM ORIGIN (0x8000_0000) and the host image at 0x8010_0000.
+    export TARGET_ARCH=riscv32imac-unknown-none-elf
+    export TARGET_FLASH_START=0x80000000
+    export QEMU_CPU="${QEMU_CPU:-rv32,spmp=true}"
+elif [ "$MCU_VARIANT" = "stm32n657" ]; then
     export OPENOCD_CONFIG=./openocd_scripts/stm32n6x.cfg
     export TARGET_FLASH_START=0x30000000
     export TARGET_ARCH=thumbv8m.main-none-eabi
@@ -436,7 +632,8 @@ echo -e ""
 echo -e "${BOLD}Configuring Host information${VANILLA}"
 
 # Host application selection
-# Options: bare_metal (default), freertos, object_detection (N657 only)
+# Options: bare_metal (default), freertos, object_detection (N657 only),
+#          two_enclaves (N657 only)
 # Usage: export HOST_APP=object_detection && source ./settings.sh
 #
 # The host tree is organized by target platform (see issue #40):
@@ -446,11 +643,19 @@ echo -e "${BOLD}Configuring Host information${VANILLA}"
 # derive PROGRAM_NAME from the directory basename).
 export HOST_APP=${HOST_APP:-bare_metal}
 
-if [ "$MCU_VARIANT" = "stm32n657" ]; then
+if [ "$MCU_VARIANT" = "riscv32" ]; then
     case "$HOST_APP" in
-        bare_metal|freertos|object_detection) ;;
+        bare_metal) ;;
         *)
-            echo -e "${FAILURE}[host_selection] Unknown HOST_APP for N657: $HOST_APP (expected bare_metal, freertos, or object_detection)${VANILLA}"
+            echo -e "${FAILURE}[host_selection] Unknown HOST_APP for RISC-V: $HOST_APP (expected bare_metal)${VANILLA}"
+            return 1
+            ;;
+    esac
+elif [ "$MCU_VARIANT" = "stm32n657" ]; then
+    case "$HOST_APP" in
+        bare_metal|freertos|object_detection|two_enclaves) ;;
+        *)
+            echo -e "${FAILURE}[host_selection] Unknown HOST_APP for N657: $HOST_APP (expected bare_metal, freertos, object_detection, or two_enclaves)${VANILLA}"
             return 1
             ;;
     esac
@@ -466,7 +671,12 @@ fi
 
 export HOST_DIR=${ROOT_DIR}/host/${MCU}/${HOST_APP}
 export HOST_NAME=${HOST_APP}
-export HOST_ELF=${HOST_DIR}/bin/${HOST_NAME}.elf
+if [ "$MCU_VARIANT" = "riscv32" ]; then
+    # The RISC-V host is a Cargo crate; its ELF is the cargo build output.
+    export HOST_ELF=${HOST_DIR}/target/${TARGET_ARCH}/release/${HOST_NAME}
+else
+    export HOST_ELF=${HOST_DIR}/bin/${HOST_NAME}.elf
+fi
 
 echo -e "${SUCCESS}[host_selection] Selected host: $HOST_APP @ $HOST_DIR${VANILLA}"
 echo -e "${SUCCESS}[host_configuration] host elf is @ $HOST_ELF${VANILLA}"

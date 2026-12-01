@@ -30,7 +30,7 @@ _signing_header_size = 0x400;
 MEMORY
 {
     AXISRAM1_S     (RWX)  : ORIGIN = 0x34000000, LENGTH = 1M
-    AXISRAM2_S     (RXAL) : ORIGIN = 0x34180000 + 0x400, LENGTH = 512K - 0x400
+    AXISRAM2_S     (RX)   : ORIGIN = 0x34180000 + 0x400, LENGTH = 512K - 0x400
     /* Host runs from AXISRAM1 NS alias (0x24000000) — AXISRAM3 (0x24200000)
      * is power-gated and RAMCFG is RIFSC-blocked from FSBL, so we use AXISRAM1
      * which is always powered by Boot ROM (RCC_MEMENR.AXISRAM1EN=1 default).
@@ -52,18 +52,34 @@ _host_entry_point = 0x24000100;
 
 /*
     Umbra sections in AXISRAM2 Secure (after 0x400 signing header):
-      - _SECURE_BOOT_TEXT_MEMORY_    : 68 KB  (0x34180400) — boot .text + .rodata
-      - _SECURE_KERNEL_TEXT_MEMORY_  : 104 KB (0x34191400) — kernel API implementations
+      - _SECURE_BOOT_TEXT_MEMORY_    : 89 KB  (0x34180400) — boot .text + .rodata
+      - _SECURE_KERNEL_TEXT_MEMORY_  : 83 KB  (0x34196800) — kernel API implementations
       - _NSC_TEXT_MEMORY_            : 4 KB   (0x341AB400) — NSC veneers (SAU-configured)
       - _SECURE_KERNEL_DATA_MEMORY_  : 128 KB (0x341AC400) — .data + .bss + stack
       - _NSC_DATA_MEMORY_            : 8 KB   (0x341CC400)
+
+   NOTE: boot grew 68K->72K->78K->80K->82K->83K by shrinking kernel-text 104K->...->89K (kernel
+   had slack). The 82K step made room for wiring the DMA-fed SHA-256 into the checkpoint
+   read_digest (hpdma + sha256_dma are pulled into any build that reaches read_digest, e.g.
+   the xspi_write_probe). The 83K step fits the DEV-ONLY async_ess_miss demonstrator module;
+   it is off in production builds, so the extra 1K is just unused boot headroom there and can be
+   reclaimed if the feature is dropped. The 87K step fits the overlay async-switch chain
+   (overlay_chain.rs, default via interenclave_overlay): .rodata overflowed 83K by ~3.3K. NSC / kernel-data / nsc-data ORIGINs are UNCHANGED, so
+   the hardcoded NSC SAU base (0x341AB400) and _umb_estack stay valid — only the boot/kernel
+   boundary moved. The 89K step fits the hot-chunk prefetch + non-destructive miss recovery
+   (overlay_chain.rs, under interenclave_overlay); kernel-text uses ~3.7K of its budget.
+   The 105K step fits the remote-attestation + secure-update glue (attest_imp.rs quote +
+   update handlers, api_impl.rs DMA-free version probe): .rodata overflowed 89K by ~8.3K.
+   Only the boot/kernel boundary moved (kernel 83K->67K, still >>3.7K used); NSC /
+   kernel-data / nsc-data ORIGINs UNCHANGED, so the hardcoded NSC SAU base (0x341AB400)
+   and _umb_estack stay valid.
 */
 
 MEMORY
 {
-    _SECURE_BOOT_TEXT_MEMORY_     (RXAL) : ORIGIN = ORIGIN(AXISRAM2_S),           LENGTH = 68K
-    _SECURE_KERNEL_TEXT_MEMORY_   (RXAL) : ORIGIN = 0x34191400,                   LENGTH = 104K
-    _NSC_TEXT_MEMORY_             (RXAL) : ORIGIN = 0x341AB400,                   LENGTH = 4K
+    _SECURE_BOOT_TEXT_MEMORY_     (RX)   : ORIGIN = ORIGIN(AXISRAM2_S),           LENGTH = 105K
+    _SECURE_KERNEL_TEXT_MEMORY_   (RX)   : ORIGIN = 0x3419A800,                   LENGTH = 67K
+    _NSC_TEXT_MEMORY_             (RX)   : ORIGIN = 0x341AB400,                   LENGTH = 4K
     _SECURE_KERNEL_DATA_MEMORY_  (RWX)  : ORIGIN = 0x341AC400,                   LENGTH = 128K
     _NSC_DATA_MEMORY_            (RWX)  : ORIGIN = 0x341CC400,                   LENGTH = 8K
 }

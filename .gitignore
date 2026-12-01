@@ -29,6 +29,8 @@ host/stm32l552/freertos/bin/*
 host/stm32l552/freertos/obj/*
 host/stm32n657/bare_metal/bin/*
 host/stm32n657/bare_metal/obj/*
+host/stm32n657/two_enclaves/bin/*
+host/stm32n657/two_enclaves/obj/*
 host/stm32n657/freertos/bin/*
 host/stm32n657/freertos/obj/*
 host/stm32n657/object_detection/bin/*
@@ -47,7 +49,9 @@ tools/last_uart_fault.log
 # repo. The user-facing documentation surface is the mdBook under
 # `book/` (sources tracked, build output gitignored).
 docs/
-.claude/
+.claude/*
+# Exception: agent definitions are meant to be shared, unlike the rest of .claude/.
+!.claude/agents/
 
 # === Build artefacts (host applications) ===
 
@@ -79,3 +83,10 @@ tools/master_key.bin
 # Build artifacts under host/<mcu>/bare_metal/ (NEVER_DO #11)
 host/*/bare_metal/lib/
 host/*/bare_metal/*.bin
+
+# RISC-V (riscv32) bare-metal host is a Cargo crate — Cargo build output dir.
+host/riscv32/bare_metal/target/
+
+
+# N657 W3 throwaway FSBL signing keys (regenerated every build, never committed)
+tools/.n657_signing_keys/

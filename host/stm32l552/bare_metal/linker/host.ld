@@ -23,12 +23,13 @@ _host_app_address = ORIGIN(FLASH_BANK_1) + LENGTH(FLASH_BANK_1) - 0x8000;
 /* Sections */
 SECTIONS
 {
-    ._host_vector_table : 
+    ._host_vector_table :
     {
-        . += 0x20;
+        _host_vector_base = .;
         KEEP(*(._host_vectors))
 
     } > FLASH_BANK_1
+    ASSERT(_host_vector_base % 0x200 == 0, "VTOR base must be 512-byte aligned")
 
     ._host_handlers _host_entry_point :
     {
@@ -55,7 +56,7 @@ SECTIONS
         _enclave_code_start = .;
         KEEP(*(.app.enclave_code))
         KEEP(*(.app.*))
-        . = _enclave_code_start + 0x400; /* Reserve 1024 bytes */
+        . = _enclave_code_start + 0x7800;
     } > FLASH_BANK_1
 
     .rodata :
@@ -93,3 +94,4 @@ PROVIDE(umbra_debug_print = 0x0803c011);    /* Thumb mode address of umbra_debug
 PROVIDE(umbra_enclave_enter = 0x0803c021);  /* Thumb mode address of umbra_enclave_enter veneer */
 PROVIDE(umbra_enclave_exit = 0x0803c031);   /* Thumb mode address of umbra_enclave_exit veneer */
 PROVIDE(umbra_enclave_status = 0x0803c041); /* Thumb mode address of umbra_enclave_status veneer */
+PROVIDE(umbra_uart_read = 0x0803c091);      /* slot 9: (ptr, len) -> bytes read, per-byte timeout */

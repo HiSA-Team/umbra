@@ -6,11 +6,13 @@
 //! mirrored by a linker ASSERT in the Tock board crate — see the
 //! table comment below.
 
+#[cfg(not(feature = "stm32l562"))]
+use arm::mmio::NVIC_ISER2;
 use arm::mmio::{NVIC_ISER0, NVIC_ISER1, SCB_SHCSR, SYST_CSR};
 
 // ─── Static NS-MPU layout (Tock host port) ──────────────────────────────
 // Six regions plus the PPB region (7 total) describing the Non-Secure MPU
-// layout Umbra Secure programs once during configure_ns_boot(), then leaves
+// layout Umbra Secure programs once during configure_untrusted_boot(), then leaves
 // immutable for the lifetime of the system. Tock runs in NS with a NoopMpu
 // stub that never rewrites these registers; the actual memory protection
 // lives here.
@@ -265,6 +267,17 @@ impl Stm32l5Platform {
             // IRQ 32 in ISER1 (Bit 0)
             *nvic_iser1 |= 1 << 0;
 
+            // Console UART: Secure-only, RX IRQ to Secure (ITNS never written).
+            drivers::gtzc::tzsc_secure_console_uart();
+            #[cfg(feature = "stm32l562")]
+            {
+                *nvic_iser1 |= 1 << 29; // USART1 = IRQ 61
+            }
+            #[cfg(not(feature = "stm32l562"))]
+            {
+                *NVIC_ISER2 |= 1 << 2; // LPUART1 = IRQ 66
+            }
+
             cortex_m::interrupt::enable();
         }
 
@@ -283,7 +296,7 @@ impl Stm32l5Platform {
         );
     }
 
-    pub(super) fn configure_ns_boot_impl(&self) {
+    pub(super) fn configure_untrusted_boot_impl(&self) {
         // Disable Secure SysTick
         unsafe {
             let syst_csr = SYST_CSR;
